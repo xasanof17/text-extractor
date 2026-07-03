@@ -1,167 +1,109 @@
 """
-Plain text and HTML extraction pipeline.
+Plain text file extraction pipeline: TXT, CSV, HTML.
 
-Handles:
-- .txt: Direct UTF-8 read with latin-1 fallback
-- .csv: Direct UTF-8 read with latin-1 fallback
-- .html / .htm: BeautifulSoup text extraction + link extraction
-
-⚠️ NO database imports. Runs inside ProcessPoolExecutor workers.
-   Returns only picklable ExtractionResult.
+Runs inside ProcessPoolExecutor workers. NO database imports.
 """
 
 import logging
-import os
-from typing import Any, List
+from typing import Any, Optional
 
 from bot.pipelines.base import ExtractionResult
+from bot.extractors.text_extractor import clean_text
+from bot.extractors.link_extractor import extract_links
+from bot.utils.lang_detect import detect_language
 
 logger = logging.getLogger(__name__)
-
-# Supported MIME types for each mode
-_TEXT_PLAIN_MIMES = {
-    "text/plain",
-    "text/csv",
-    "application/csv",
-}
-
-_TEXT_HTML_MIMES = {
-    "text/html",
-    "application/xhtml+xml",
-}
-
-
-def _read_with_fallback(file_path: str) -> str:
-    """
-    Read a file as text using UTF-8, falling back to latin-1 on decode error.
-    
-    Args:
-        file_path: Path to the text file
-    
-    Returns:
-        File contents as string
-    """
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            return f.read()
-    except UnicodeDecodeError:
-        logger.debug(f"UTF-8 decode failed for {file_path}, trying latin-1")
-        with open(file_path, "r", encoding="latin-1") as f:
-            return f.read()
 
 
 def extract_text_file(
     file_path: str,
     mime_type: str,
-    config_dict: dict,
+    config: dict,
     job_id: str,
     shared_state: Any,
+    user_language: Optional[str] = None,
 ) -> ExtractionResult:
     """
-    Extract text and links from a plain text, CSV, or HTML file.
-    
-    Args:
-        file_path: Path to the text/html file
-        mime_type: MIME type to determine extraction strategy
-        config_dict: Configuration dict
-        job_id: Job identifier
-        shared_state: Multiprocessing Manager dict proxy
-    
-    Returns:
-        ExtractionResult with text and links
+    Extract text and links from plain text files.
+
+    Supports: text/plain, text/csv, text/html, application/csv
     """
+    _update_progress(shared_state, job_id, 0, 1)
+
     try:
-        # Determine file type from both MIME and extension for robustness
-        _, ext = os.path.splitext(file_path.lower())
-        
-        is_html = mime_type in _TEXT_HTML_MIMES or ext in (".html", ".htm")
-        
-        if is_html:
-            return _extract_html(file_path, mime_type)
-        else:
-            return _extract_plain_text(file_path, mime_type)
-    
+        # Try UTF-8 first, fallback to latin-1
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                raw_text = f.read()
+        except UnicodeDecodeError:
+            with open(file_path, "r", encoding="latin-1") as f:
+                raw_text = f.read()
+
+        # HTML: extract text + links via BeautifulSoup
+        if "html" in mime_type.lower():
+            try:
+                from bs4 import BeautifulSoup
+
+                soup = BeautifulSoup(raw_text, "lxml")
+
+                # Remove script and style tags
+                for script_or_style in soup(["script", "style"]):
+                    script_or_style.decompose()
+
+                # Get text
+                text = soup.get_text(separator="\n", strip=True)
+
+                # Extract links from <a href="...">
+                html_links = [a.get("href") for a in soup.find_all("a", href=True)]
+                html_links = [
+                    link for link in html_links
+                    if link.startswith(("http://", "https://", "ftp://"))
+                ]
+
+                all_links = list(dict.fromkeys(html_links + extract_links(text)))
+                clean_txt = clean_text(text)
+
+                _update_progress(shared_state, job_id, 1, 1)
+
+                return ExtractionResult(
+                    text=clean_txt,
+                    links=all_links,
+                    language=detect_language(clean_txt, user_language),
+                    confidence=100.0,
+                    engine_used="parser",
+                    page_count=1,
+                    file_type=mime_type,
+                )
+            except Exception as e:
+                logger.debug(f"HTML parsing failed, treating as plain text: {e}")
+
+        # Plain text / CSV: just clean and extract links from text
+        clean_txt = clean_text(raw_text)
+        all_links = extract_links(clean_txt)
+
+        _update_progress(shared_state, job_id, 1, 1)
+
+        return ExtractionResult(
+            text=clean_txt,
+            links=all_links,
+            language=detect_language(clean_txt, user_language),
+            confidence=100.0,
+            engine_used="parser",
+            page_count=1,
+            file_type=mime_type,
+        )
+
     except Exception as e:
-        logger.error(f"Text extraction failed for {file_path}: {e}", exc_info=True)
-        return ExtractionResult(error=str(e))
+        logger.error(f"Text file extraction failed: {e}", exc_info=True)
+        return ExtractionResult(error=f"Text file processing failed: {str(e)}")
 
 
-def _extract_plain_text(file_path: str, mime_type: str) -> ExtractionResult:
-    """
-    Extract plain text from .txt or .csv files.
-    
-    Args:
-        file_path: Path to the file
-        mime_type: MIME type for metadata
-    
-    Returns:
-        ExtractionResult with text content
-    """
-    text = _read_with_fallback(file_path)
-    
-    return ExtractionResult(
-        text=text.strip(),
-        links=[],
-        tables=[],
-        embedded_image_paths=[],
-        engine_used="parser",
-        file_type=mime_type,
-    )
-
-
-def _extract_html(file_path: str, mime_type: str) -> ExtractionResult:
-    """
-    Extract text and links from an HTML file using BeautifulSoup.
-    
-    Args:
-        file_path: Path to the HTML file
-        mime_type: MIME type for metadata
-    
-    Returns:
-        ExtractionResult with text and hrefs
-    """
-    from bs4 import BeautifulSoup
-    
-    raw_html = _read_with_fallback(file_path)
-    
-    soup = BeautifulSoup(raw_html, features="lxml")
-    
-    # Remove script and style elements before text extraction
-    for tag in soup(["script", "style", "head", "meta", "noscript"]):
-        tag.decompose()
-    
-    # Extract clean text (get_text collapses whitespace)
-    text = soup.get_text(separator="\n")
-    
-    # Clean up excessive blank lines
-    lines = [line.strip() for line in text.splitlines()]
-    cleaned_lines = []
-    prev_blank = False
-    for line in lines:
-        if not line:
-            if not prev_blank:
-                cleaned_lines.append("")
-            prev_blank = True
-        else:
-            cleaned_lines.append(line)
-            prev_blank = False
-    
-    text = "\n".join(cleaned_lines).strip()
-    
-    # Extract hyperlinks
-    links: List[str] = []
-    seen_links: set = set()
-    for a_tag in soup.find_all("a", href=True):
-        href = a_tag["href"].strip()
-        if href and href not in seen_links and not href.startswith("#"):
-            seen_links.add(href)
-            links.append(href)
-    
-    return ExtractionResult(
-        text=text,
-        links=links,
-        tables=[],
-        embedded_image_paths=[],
-        engine_used="parser",
-        file_type=mime_type,
-    )
+def _update_progress(shared_state, job_id: str, page: int, total: int) -> None:
+    try:
+        if job_id in shared_state:
+            state = dict(shared_state[job_id])
+            state["page"] = page
+            state["total"] = total
+            shared_state[job_id] = state
+    except Exception:
+        pass

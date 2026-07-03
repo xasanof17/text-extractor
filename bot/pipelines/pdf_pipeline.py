@@ -1,337 +1,209 @@
 """
 PDF extraction pipeline.
 
-Handles two classes of PDF pages:
-- Native (has selectable text): extract text, hyperlinks, and embedded images via PyMuPDF
-- Scanned (image-only): render at 300 DPI → preprocess → OCR via merger
+Handles native (text-based), scanned, and mixed PDFs.
+Runs inside ProcessPoolExecutor workers. NO database imports.
 
-All pages also run through pdfplumber for table detection (works for both types).
-
-⚠️ NO database imports. This module runs inside a ProcessPoolExecutor worker.
-   Returns only picklable ExtractionResult.
+Strategy per page:
+  - Native page (has embedded text): extract text + links + images via PyMuPDF
+  - Scanned page (image only): render at 300 DPI -> OCR via merger.py
+  - All pages: pdfplumber for table detection
 """
 
-import io
 import logging
-import os
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
-
-from PIL import Image
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from bot.pipelines.base import ExtractionResult
-from bot.ocr.merger import merge_ocr_results
+from bot.extractors.text_extractor import clean_text
+from bot.extractors.link_extractor import extract_links
+from bot.extractors.table_extractor import format_table
+from bot.utils.lang_detect import detect_language
 
 logger = logging.getLogger(__name__)
 
-# Minimum number of characters on a page to consider it "native" (not scanned)
-_NATIVE_TEXT_MIN_CHARS = 20
-# DPI for rendering scanned pages
-_RENDER_DPI = 300
-
-
-def _is_native_page(page) -> bool:
-    """
-    Detect if a fitz page contains selectable text (native) or is image-only (scanned).
-    
-    A page is considered native if it has at least _NATIVE_TEXT_MIN_CHARS characters
-    of extractable text.
-    """
-    text = page.get_text("text").strip()
-    return len(text) >= _NATIVE_TEXT_MIN_CHARS
-
-
-def _extract_native_page(
-    page,
-    page_index: int,
-    doc,
-    embed_dir: str,
-) -> Tuple[str, List[str], List[str]]:
-    """
-    Extract text, hyperlinks, and embedded images from a native (text-based) PDF page.
-    
-    Args:
-        page: fitz page object
-        page_index: 0-based page index
-        doc: fitz document object (for image extraction)
-        embed_dir: directory to save embedded images
-    
-    Returns:
-        (text, links, image_paths)
-    """
-    # Text extraction
-    text = page.get_text("text").strip()
-    
-    # Hyperlink extraction
-    links = []
-    for link in page.get_links():
-        if link.get("kind") == 2:  # External URI
-            uri = link.get("uri", "").strip()
-            if uri:
-                links.append(uri)
-    
-    # Embedded image extraction
-    image_paths = []
-    image_list = page.get_images(full=True)
-    
-    for img_index, img_info in enumerate(image_list):
-        xref = img_info[0]
-        try:
-            base_image = doc.extract_image(xref)
-            image_bytes = base_image.get("image", b"")
-            image_ext = base_image.get("ext", "png")
-            
-            if not image_bytes:
-                continue
-            
-            img_filename = f"page{page_index + 1}_img{img_index + 1}.{image_ext}"
-            img_path = os.path.join(embed_dir, img_filename)
-            
-            with open(img_path, "wb") as f:
-                f.write(image_bytes)
-            
-            image_paths.append(img_path)
-        except Exception as e:
-            logger.debug(f"Failed to extract image {img_index} from page {page_index}: {e}")
-    
-    return text, links, image_paths
-
-
-def _render_page_to_pil(page, dpi: int = _RENDER_DPI) -> Image.Image:
-    """
-    Render a fitz page to a PIL Image at the specified DPI.
-    
-    Args:
-        page: fitz page object
-        dpi: Resolution in dots per inch
-    
-    Returns:
-        PIL Image
-    """
-    zoom = dpi / 72.0  # fitz default is 72 DPI
-    matrix = __import__("fitz").Matrix(zoom, zoom)
-    pixmap = page.get_pixmap(matrix=matrix, alpha=False)
-    
-    # Convert fitz pixmap to PIL Image
-    img_bytes = pixmap.tobytes("png")
-    return Image.open(io.BytesIO(img_bytes)).convert("RGB")
-
-
-def _extract_tables_pdfplumber(file_path: str, page_number: int) -> List[Dict[str, Any]]:
-    """
-    Extract tables from a single PDF page using pdfplumber.
-    
-    Args:
-        file_path: Path to the PDF file
-        page_number: 0-based page index
-    
-    Returns:
-        List of table dicts with "markdown" and "json" keys
-    """
-    tables = []
-    try:
-        import pdfplumber
-        with pdfplumber.open(file_path) as plumb_pdf:
-            if page_number >= len(plumb_pdf.pages):
-                return []
-            
-            plumb_page = plumb_pdf.pages[page_number]
-            raw_tables = plumb_page.extract_tables()
-            
-            for raw_table in (raw_tables or []):
-                if not raw_table:
-                    continue
-                
-                # Build JSON representation (list of row lists)
-                json_table = [
-                    [str(cell) if cell is not None else "" for cell in row]
-                    for row in raw_table
-                ]
-                
-                # Build Markdown representation
-                md_lines = []
-                if json_table:
-                    # Header row
-                    md_lines.append("| " + " | ".join(json_table[0]) + " |")
-                    # Separator
-                    md_lines.append("|" + "|".join(["---"] * len(json_table[0])) + "|")
-                    # Data rows
-                    for row in json_table[1:]:
-                        md_lines.append("| " + " | ".join(row) + " |")
-                
-                tables.append({
-                    "markdown": "\n".join(md_lines),
-                    "json": json_table,
-                })
-    
-    except Exception as e:
-        logger.debug(f"pdfplumber table extraction failed for page {page_number}: {e}")
-    
-    return tables
+# Threshold: if a page has fewer chars than this, treat as scanned
+_NATIVE_TEXT_THRESHOLD = 20
 
 
 def extract_pdf(
     file_path: str,
-    config_dict: dict,
+    config: dict,
     job_id: str,
     shared_state: Any,
+    user_language: Optional[str] = None,
 ) -> ExtractionResult:
     """
-    Extract all content from a PDF file.
-    
-    For each page:
-    - Detects native vs scanned pages using PyMuPDF text extraction
-    - Native pages: text + hyperlinks + embedded images via fitz
-    - Scanned pages: render at 300 DPI → OCR merger
-    - All pages: run pdfplumber for table detection
-    
-    Progress is written to shared_state[job_id] between each page.
-    Cancel checks happen between each page.
-    
+    Extract structured data from a PDF file.
+
     Args:
         file_path: Path to the PDF file
-        config_dict: Configuration dict
-        job_id: Job identifier for progress tracking
-        shared_state: Multiprocessing Manager dict proxy
-    
+        config: Worker config dict
+        job_id: Unique job identifier
+        shared_state: multiprocessing.Manager().dict() proxy
+        user_language: User's preferred language (optional)
+
     Returns:
-        ExtractionResult (always picklable, never raises)
+        ExtractionResult with text, links, tables, page_count, confidence
     """
-    import fitz  # PyMuPDF
-    
-    embed_dir = tempfile.mkdtemp(prefix="pdf_images_")
-    
     try:
+        import fitz  # PyMuPDF
+
         doc = fitz.open(file_path)
     except Exception as e:
-        return ExtractionResult(error=str(e))
-    
+        if "password" in str(e).lower() or "encrypted" in str(e).lower():
+            return ExtractionResult(
+                error="🔒 This PDF is password-protected. Please provide an unlocked version."
+            )
+        return ExtractionResult(error=f"Could not open PDF: {str(e)}")
+
+    total_pages = len(doc)
+    all_text_parts: List[str] = []
+    all_links: List[str] = []
+    all_tables: List[Dict] = []
+    all_image_paths: List[str] = []
+    total_confidence = 0.0
+    ocr_page_count = 0
+    engine_used = "native"
+    temp_dir = tempfile.mkdtemp(prefix="pdf_imgs_")
+
     try:
-        # Handle password-protected PDFs
-        if doc.is_encrypted:
-            doc.close()
-            return ExtractionResult(error="This PDF is password-protected.")
-        
-        total_pages = len(doc)
-        
-        all_text_parts: List[str] = []
-        all_links: List[str] = []
-        all_tables: List[Dict[str, Any]] = []
-        all_image_paths: List[str] = []
-        
-        # Track OCR confidence for scanned pages
-        ocr_confidences: List[float] = []
-        engines_used: List[str] = []
-        
-        # Initialize progress
-        try:
-            state = dict(shared_state.get(job_id, {}))
-            state.update({"page": 0, "total": total_pages, "cancelled": state.get("cancelled", False)})
-            shared_state[job_id] = state
-        except Exception:
-            pass
-        
-        for page_index in range(total_pages):
-            # --- Cancel check ---
-            try:
-                job_state = dict(shared_state.get(job_id, {}))
-                if job_state.get("cancelled", False):
-                    logger.info(f"Job {job_id}: cancelled at page {page_index + 1}/{total_pages}")
-                    doc.close()
-                    return ExtractionResult(
-                        error="Job was cancelled.",
-                        page_count=page_index,
-                    )
-            except Exception:
-                pass
-            
-            # --- Update progress ---
-            try:
-                state = dict(shared_state.get(job_id, {}))
-                state.update({"page": page_index + 1, "total": total_pages})
-                shared_state[job_id] = state
-            except Exception:
-                pass
-            
-            page = doc[page_index]
-            
-            try:
-                if _is_native_page(page):
-                    # Native page: direct text + links + images
-                    text, links, image_paths = _extract_native_page(
-                        page, page_index, doc, embed_dir
-                    )
-                    if text:
-                        all_text_parts.append(text)
-                    all_links.extend(links)
-                    all_image_paths.extend(image_paths)
-                    engines_used.append("native")
-                
-                else:
-                    # Scanned page: render → OCR
+        for page_num in range(total_pages):
+            # Update progress
+            _update_progress(shared_state, job_id, page_num + 1, total_pages)
+
+            # Check cancel between pages
+            if _is_cancelled(shared_state, job_id):
+                logger.info(f"PDF extraction cancelled at page {page_num + 1}/{total_pages}")
+                break
+
+            page = doc[page_num]
+
+            # ── Native text extraction ──────────────────────────────────────
+            page_text = page.get_text("text")
+            is_native = len(page_text.strip()) >= _NATIVE_TEXT_THRESHOLD
+
+            if is_native:
+                all_text_parts.append(page_text)
+
+                # Extract hyperlinks from native page
+                for link in page.get_links():
+                    uri = link.get("uri", "")
+                    if uri and uri.startswith(("http://", "https://", "ftp://")):
+                        all_links.append(uri)
+
+                # Extract embedded images from native page
+                img_list = page.get_images(full=True)
+                for img_index, img_ref in enumerate(img_list):
                     try:
-                        pil_image = _render_page_to_pil(page)
-                        ocr_text, ocr_confidence, engine_used = merge_ocr_results(
-                            pil_image, config_dict
+                        xref = img_ref[0]
+                        base_image = doc.extract_image(xref)
+                        img_bytes = base_image["image"]
+                        ext = base_image.get("ext", "png")
+                        img_path = os.path.join(
+                            temp_dir, f"page{page_num + 1}_img{img_index}.{ext}"
                         )
-                        if ocr_text:
-                            all_text_parts.append(ocr_text)
-                        ocr_confidences.append(ocr_confidence)
-                        engines_used.append(engine_used)
-                    except Exception as ocr_err:
-                        logger.warning(f"OCR failed for page {page_index + 1}: {ocr_err}")
-                
-                # Tables: run pdfplumber on every page regardless of type
-                tables = _extract_tables_pdfplumber(file_path, page_index)
-                all_tables.extend(tables)
-            
-            except Exception as page_err:
-                logger.warning(f"Failed to process page {page_index + 1}: {page_err}")
-        
-        doc.close()
-        
-        # Deduplicate links
-        seen_links = set()
-        unique_links = []
-        for link in all_links:
-            if link not in seen_links:
-                seen_links.add(link)
-                unique_links.append(link)
-        
-        # Aggregate metadata
-        full_text = "\n\n".join(part for part in all_text_parts if part)
-        
-        # Mean confidence across all OCR pages
-        mean_confidence = (
-            sum(ocr_confidences) / len(ocr_confidences) if ocr_confidences else 0.0
-        )
-        
-        # Determine primary engine used
-        if engines_used:
-            non_native = [e for e in engines_used if e != "native"]
-            if non_native:
-                # Most common non-native engine
-                primary_engine = max(set(non_native), key=non_native.count)
+                        with open(img_path, "wb") as f:
+                            f.write(img_bytes)
+                        all_image_paths.append(img_path)
+                    except Exception:
+                        pass
+
             else:
-                primary_engine = "native"
-        else:
-            primary_engine = "native"
-        
-        return ExtractionResult(
-            text=full_text,
-            links=unique_links,
-            tables=all_tables,
-            embedded_image_paths=all_image_paths,
-            confidence=mean_confidence,
-            engine_used=primary_engine,
-            page_count=total_pages,
-            file_type="application/pdf",
-        )
-    
+                # ── Scanned page — render + OCR ─────────────────────────────
+                try:
+                    from PIL import Image
+                    from bot.ocr.merger import run_ocr
+
+                    # Render page at 300 DPI
+                    mat = fitz.Matrix(300 / 72, 300 / 72)
+                    pix = page.get_pixmap(matrix=mat, alpha=False)
+                    img_bytes = pix.tobytes("png")
+
+                    from io import BytesIO
+                    pil_img = Image.open(BytesIO(img_bytes))
+
+                    ocr_text, confidence, ocr_engine = run_ocr(pil_img, config)
+                    if ocr_text.strip():
+                        all_text_parts.append(ocr_text)
+                        total_confidence += confidence
+                        ocr_page_count += 1
+                        engine_used = ocr_engine
+
+                except Exception as e:
+                    logger.warning(f"OCR failed on page {page_num + 1}: {e}")
+
+            # ── Table extraction via pdfplumber (all pages) ──────────────────
+            try:
+                import pdfplumber
+                with pdfplumber.open(file_path) as plumber_pdf:
+                    if page_num < len(plumber_pdf.pages):
+                        plumber_page = plumber_pdf.pages[page_num]
+                        tables = plumber_page.extract_tables()
+                        for table in (tables or []):
+                            if table:
+                                all_tables.append(format_table(table))
+            except Exception as e:
+                logger.debug(f"pdfplumber table extraction failed on page {page_num + 1}: {e}")
+
+        doc.close()
+
     except Exception as e:
-        logger.error(f"PDF extraction failed: {e}", exc_info=True)
         try:
             doc.close()
         except Exception:
             pass
-        return ExtractionResult(error=str(e))
+        logger.error(f"PDF pipeline error: {e}", exc_info=True)
+        return ExtractionResult(error=f"PDF processing failed: {str(e)}")
+
+    # Merge all text parts
+    full_text = clean_text("\n\n".join(all_text_parts))
+
+    # Merge links: from native pages + extracted from text
+    text_links = extract_links(full_text)
+    merged_links = list(dict.fromkeys(all_links + text_links))  # deduplicate, preserve order
+
+    # Compute mean OCR confidence (native pages = 100%)
+    native_pages = total_pages - ocr_page_count
+    if total_pages > 0:
+        mean_confidence = (native_pages * 100.0 + total_confidence) / total_pages
+    else:
+        mean_confidence = 100.0
+
+    # If entirely native, engine is native
+    if ocr_page_count == 0:
+        engine_used = "native"
+
+    language = detect_language(full_text, user_language)
+
+    return ExtractionResult(
+        text=full_text,
+        links=merged_links,
+        tables=all_tables,
+        embedded_image_paths=all_image_paths,
+        language=language,
+        confidence=round(mean_confidence, 1),
+        engine_used=engine_used,
+        page_count=total_pages,
+        file_type="application/pdf",
+    )
+
+
+def _update_progress(shared_state, job_id: str, page: int, total: int) -> None:
+    try:
+        if job_id in shared_state:
+            state = dict(shared_state[job_id])
+            state["page"] = page
+            state["total"] = total
+            shared_state[job_id] = state
+    except Exception:
+        pass
+
+
+def _is_cancelled(shared_state, job_id: str) -> bool:
+    try:
+        return shared_state.get(job_id, {}).get("cancelled", False)
+    except Exception:
+        return False

@@ -1,27 +1,44 @@
 """
-Office document extraction pipelines.
+Office file extraction pipelines: DOCX, XLSX, PPTX.
 
-Supports:
-- DOCX via python-docx
-- XLSX via openpyxl
-- PPTX via python-pptx
-
-Each extractor handles: text, tables, embedded images, hyperlinks.
-Dispatcher function extract_office() routes by MIME type.
-
-⚠️ NO database imports. Runs inside ProcessPoolExecutor workers.
-   Returns only picklable ExtractionResult.
+Runs inside ProcessPoolExecutor workers. NO database imports.
 """
 
-import io
 import logging
 import os
 import tempfile
-from typing import Any, Dict, List, Tuple
+from typing import Any, List, Optional
 
 from bot.pipelines.base import ExtractionResult
+from bot.extractors.text_extractor import clean_text
+from bot.extractors.link_extractor import extract_links
+from bot.extractors.table_extractor import format_table
+from bot.utils.lang_detect import detect_language
 
 logger = logging.getLogger(__name__)
+
+
+def extract_office(
+    file_path: str,
+    mime_type: str,
+    config: dict,
+    job_id: str,
+    shared_state: Any,
+    user_language: Optional[str] = None,
+) -> ExtractionResult:
+    """Dispatch to the correct office pipeline based on MIME type."""
+    _update_progress(shared_state, job_id, 0, 1)
+
+    mime_lower = mime_type.lower()
+
+    if "wordprocessingml" in mime_lower or "msword" in mime_lower:
+        return extract_docx(file_path, config, job_id, shared_state, user_language)
+    elif "spreadsheetml" in mime_lower or "ms-excel" in mime_lower:
+        return extract_xlsx(file_path, config, job_id, shared_state, user_language)
+    elif "presentationml" in mime_lower or "ms-powerpoint" in mime_lower:
+        return extract_pptx(file_path, config, job_id, shared_state, user_language)
+    else:
+        return ExtractionResult(error=f"Unsupported office format: {mime_type}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -30,104 +47,82 @@ logger = logging.getLogger(__name__)
 
 def extract_docx(
     file_path: str,
-    config_dict: dict,
+    config: dict,
     job_id: str,
     shared_state: Any,
+    user_language: Optional[str] = None,
 ) -> ExtractionResult:
-    """
-    Extract content from a DOCX file using python-docx.
-    
-    Extracts:
-    - Paragraphs (body text, headings)
-    - Tables (as table dicts with markdown + json keys)
-    - Embedded images (saved to temp dir, paths returned)
-    - Hyperlinks from paragraph runs
-    
-    Args:
-        file_path: Path to the .docx file
-        config_dict: Configuration dict
-        job_id: Job identifier
-        shared_state: Multiprocessing Manager dict proxy
-    
-    Returns:
-        ExtractionResult
-    """
+    """Extract text, tables, links, and embedded images from a DOCX file."""
     try:
         from docx import Document
-        from docx.oxml.ns import qn
-        from lxml import etree
-        
+        from docx.opc.constants import RELATIONSHIP_TYPE as RT
+
         doc = Document(file_path)
-        
-        # --- Extract paragraphs ---
         text_parts: List[str] = []
-        for para in doc.paragraphs:
-            para_text = para.text.strip()
-            if para_text:
-                text_parts.append(para_text)
-        
-        # --- Extract tables ---
-        tables: List[Dict[str, Any]] = []
-        for table in doc.tables:
-            json_table = []
-            for row in table.rows:
-                row_data = [cell.text.strip() for cell in row.cells]
-                json_table.append(row_data)
-            
-            # Build markdown representation
-            md_lines = []
-            if json_table:
-                md_lines.append("| " + " | ".join(json_table[0]) + " |")
-                md_lines.append("|" + "|".join(["---"] * len(json_table[0])) + "|")
-                for row in json_table[1:]:
-                    md_lines.append("| " + " | ".join(row) + " |")
-            
-            tables.append({
-                "markdown": "\n".join(md_lines),
-                "json": json_table,
-            })
-        
-        # --- Extract hyperlinks ---
-        links: List[str] = []
-        seen_links = set()
-        for rel in doc.part.rels.values():
-            if "hyperlink" in rel.reltype.lower():
-                url = rel._target
-                if url and url not in seen_links:
-                    seen_links.add(url)
-                    links.append(url)
-        
-        # --- Extract embedded images ---
-        embed_dir = tempfile.mkdtemp(prefix="docx_images_")
+        all_links: List[str] = []
+        all_tables = []
         image_paths: List[str] = []
-        
-        for rel in doc.part.rels.values():
-            if "image" in rel.reltype.lower():
-                try:
-                    image_part = rel.target_part
-                    ext = os.path.splitext(image_part.partname)[1] or ".png"
-                    img_filename = f"img_{len(image_paths) + 1}{ext}"
-                    img_path = os.path.join(embed_dir, img_filename)
-                    with open(img_path, "wb") as f:
-                        f.write(image_part.blob)
-                    image_paths.append(img_path)
-                except Exception as e:
-                    logger.debug(f"DOCX: failed to extract image: {e}")
-        
-        full_text = "\n\n".join(text_parts)
-        
+        temp_dir = tempfile.mkdtemp(prefix="docx_imgs_")
+
+        _update_progress(shared_state, job_id, 0, 1)
+
+        # Paragraphs
+        for para in doc.paragraphs:
+            if para.text.strip():
+                text_parts.append(para.text)
+
+        # Tables
+        for table in doc.tables:
+            rows = [[cell.text for cell in row.cells] for row in table.rows]
+            if rows:
+                all_tables.append(format_table(rows))
+
+        # Hyperlinks (from relationships)
+        try:
+            for rel in doc.part.rels.values():
+                if rel.reltype == RT.HYPERLINK:
+                    target = rel._target
+                    if target and target.startswith(("http://", "https://")):
+                        all_links.append(target)
+        except Exception:
+            pass
+
+        # Embedded images
+        try:
+            for i, rel in enumerate(doc.part.rels.values()):
+                if "image" in rel.reltype.lower():
+                    try:
+                        img_data = rel.target_part.blob
+                        ext = rel.target_part.content_type.split("/")[-1].replace("jpeg", "jpg")
+                        img_path = os.path.join(temp_dir, f"img_{i}.{ext}")
+                        with open(img_path, "wb") as f:
+                            f.write(img_data)
+                        image_paths.append(img_path)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        full_text = clean_text("\n".join(text_parts))
+        text_links = extract_links(full_text)
+        merged_links = list(dict.fromkeys(all_links + text_links))
+
+        _update_progress(shared_state, job_id, 1, 1)
+
         return ExtractionResult(
             text=full_text,
-            links=links,
-            tables=tables,
+            links=merged_links,
+            tables=all_tables,
             embedded_image_paths=image_paths,
+            language=detect_language(full_text, user_language),
+            confidence=100.0,
             engine_used="parser",
+            page_count=1,
             file_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
-    
     except Exception as e:
         logger.error(f"DOCX extraction failed: {e}", exc_info=True)
-        return ExtractionResult(error=str(e))
+        return ExtractionResult(error=f"DOCX processing failed: {str(e)}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -136,100 +131,67 @@ def extract_docx(
 
 def extract_xlsx(
     file_path: str,
-    config_dict: dict,
+    config: dict,
     job_id: str,
     shared_state: Any,
+    user_language: Optional[str] = None,
 ) -> ExtractionResult:
-    """
-    Extract content from an XLSX file using openpyxl.
-    
-    Extracts:
-    - All sheets as table dicts (with sheet name as context)
-    - Cell hyperlinks (collected into links list)
-    
-    Args:
-        file_path: Path to the .xlsx file
-        config_dict: Configuration dict
-        job_id: Job identifier
-        shared_state: Multiprocessing Manager dict proxy
-    
-    Returns:
-        ExtractionResult
-    """
+    """Extract tables, text, and hyperlinks from all sheets in an XLSX file."""
     try:
         import openpyxl
-        
+
         wb = openpyxl.load_workbook(file_path, data_only=True)
-        
-        tables: List[Dict[str, Any]] = []
-        links: List[str] = []
-        seen_links: set = set()
+        all_tables = []
+        all_links: List[str] = []
         text_parts: List[str] = []
-        
-        for sheet_name in wb.sheetnames:
+        total_sheets = len(wb.sheetnames)
+
+        for sheet_index, sheet_name in enumerate(wb.sheetnames):
+            _update_progress(shared_state, job_id, sheet_index + 1, total_sheets)
+
+            if _is_cancelled(shared_state, job_id):
+                break
+
             ws = wb[sheet_name]
-            
-            # Collect all rows as strings
-            json_table: List[List[str]] = []
+
+            # Build table rows
+            rows = []
+            for row in ws.iter_rows(values_only=True):
+                str_row = [str(cell) if cell is not None else "" for cell in row]
+                if any(cell.strip() for cell in str_row):
+                    rows.append(str_row)
+
+            if rows:
+                all_tables.append(format_table(rows))
+                # Add sheet text for language detection
+                text_parts.append(f"[Sheet: {sheet_name}]")
+                for row in rows[:3]:  # Sample first 3 rows for text
+                    text_parts.append(" | ".join(row))
+
+            # Hyperlinks
             for row in ws.iter_rows():
-                row_data = []
                 for cell in row:
-                    # Extract cell value
-                    cell_value = ""
-                    if cell.value is not None:
-                        cell_value = str(cell.value).strip()
-                    row_data.append(cell_value)
-                    
-                    # Extract hyperlink if present
                     if cell.hyperlink and cell.hyperlink.target:
-                        url = cell.hyperlink.target.strip()
-                        if url and url not in seen_links:
-                            seen_links.add(url)
-                            links.append(url)
-                
-                # Only include non-empty rows
-                if any(v.strip() for v in row_data):
-                    json_table.append(row_data)
-            
-            if not json_table:
-                continue
-            
-            # Build Markdown table
-            md_lines = []
-            # Use first row as header
-            md_lines.append("| " + " | ".join(json_table[0]) + " |")
-            md_lines.append("|" + "|".join(["---"] * len(json_table[0])) + "|")
-            for row in json_table[1:]:
-                md_lines.append("| " + " | ".join(row) + " |")
-            
-            tables.append({
-                "markdown": f"**Sheet: {sheet_name}**\n\n" + "\n".join(md_lines),
-                "json": json_table,
-                "sheet_name": sheet_name,
-            })
-            
-            # Add sheet text for full_text
-            sheet_text = f"[Sheet: {sheet_name}]\n" + "\n".join(
-                " | ".join(row) for row in json_table
-            )
-            text_parts.append(sheet_text)
-        
-        wb.close()
-        
-        full_text = "\n\n".join(text_parts)
-        
+                        target = cell.hyperlink.target
+                        if target.startswith(("http://", "https://")):
+                            all_links.append(target)
+
+        full_text = clean_text("\n".join(text_parts))
+        merged_links = list(dict.fromkeys(all_links + extract_links(full_text)))
+
         return ExtractionResult(
             text=full_text,
-            links=links,
-            tables=tables,
-            embedded_image_paths=[],
+            links=merged_links,
+            tables=all_tables,
+            language=detect_language(full_text, user_language),
+            confidence=100.0,
             engine_used="parser",
+            page_count=total_sheets,
             file_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-    
     except Exception as e:
         logger.error(f"XLSX extraction failed: {e}", exc_info=True)
-        return ExtractionResult(error=str(e))
+        return ExtractionResult(error=f"XLSX processing failed: {str(e)}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -238,137 +200,106 @@ def extract_xlsx(
 
 def extract_pptx(
     file_path: str,
-    config_dict: dict,
+    config: dict,
     job_id: str,
     shared_state: Any,
+    user_language: Optional[str] = None,
 ) -> ExtractionResult:
-    """
-    Extract content from a PPTX file using python-pptx.
-    
-    Extracts:
-    - Slide text (all text frames)
-    - Speaker notes
-    - Embedded images (saved to temp dir)
-    
-    Args:
-        file_path: Path to the .pptx file
-        config_dict: Configuration dict
-        job_id: Job identifier
-        shared_state: Multiprocessing Manager dict proxy
-    
-    Returns:
-        ExtractionResult
-    """
+    """Extract text, speaker notes, links, and images from a PPTX file."""
     try:
         from pptx import Presentation
-        from pptx.util import Inches
-        
+        from pptx.util import Pt
+
         prs = Presentation(file_path)
-        
         text_parts: List[str] = []
-        embed_dir = tempfile.mkdtemp(prefix="pptx_images_")
+        all_links: List[str] = []
         image_paths: List[str] = []
-        
-        for slide_index, slide in enumerate(prs.slides):
+        total_slides = len(prs.slides)
+        temp_dir = tempfile.mkdtemp(prefix="pptx_imgs_")
+
+        for slide_num, slide in enumerate(prs.slides):
+            _update_progress(shared_state, job_id, slide_num + 1, total_slides)
+
+            if _is_cancelled(shared_state, job_id):
+                break
+
             slide_texts: List[str] = []
-            
-            # Extract text from all shapes
+
             for shape in slide.shapes:
                 # Text frames
                 if shape.has_text_frame:
                     for para in shape.text_frame.paragraphs:
-                        para_text = para.text.strip()
-                        if para_text:
-                            slide_texts.append(para_text)
-                
-                # Embedded images (pictures)
-                if shape.shape_type == 13:  # MSO_SHAPE_TYPE.PICTURE
-                    try:
-                        image = shape.image
-                        ext = image.ext or "png"
-                        img_filename = f"slide{slide_index + 1}_img{len(image_paths) + 1}.{ext}"
-                        img_path = os.path.join(embed_dir, img_filename)
+                        line = para.text.strip()
+                        if line:
+                            slide_texts.append(line)
+
+                # Hyperlinks in runs
+                try:
+                    if shape.has_text_frame:
+                        for para in shape.text_frame.paragraphs:
+                            for run in para.runs:
+                                if run.hyperlink and run.hyperlink.address:
+                                    addr = run.hyperlink.address
+                                    if addr.startswith(("http://", "https://")):
+                                        all_links.append(addr)
+                except Exception:
+                    pass
+
+                # Images
+                try:
+                    if shape.shape_type == 13:  # MSO_SHAPE_TYPE.PICTURE
+                        img_bytes = shape.image.blob
+                        ext = shape.image.ext
+                        img_path = os.path.join(temp_dir, f"slide{slide_num + 1}_img_{shape.shape_id}.{ext}")
                         with open(img_path, "wb") as f:
-                            f.write(image.blob)
+                            f.write(img_bytes)
                         image_paths.append(img_path)
-                    except Exception as e:
-                        logger.debug(f"PPTX: failed to extract image from slide {slide_index + 1}: {e}")
-            
+                except Exception:
+                    pass
+
             # Speaker notes
-            if slide.has_notes_slide:
-                notes_frame = slide.notes_slide.notes_text_frame
-                if notes_frame:
-                    notes_text = notes_frame.text.strip()
-                    if notes_text:
-                        slide_texts.append(f"[Notes] {notes_text}")
-            
+            try:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+                if notes:
+                    slide_texts.append(f"[Notes: {notes}]")
+            except Exception:
+                pass
+
             if slide_texts:
-                slide_block = f"[Slide {slide_index + 1}]\n" + "\n".join(slide_texts)
-                text_parts.append(slide_block)
-        
-        full_text = "\n\n".join(text_parts)
-        
+                text_parts.append(f"[Slide {slide_num + 1}]\n" + "\n".join(slide_texts))
+
+        full_text = clean_text("\n\n".join(text_parts))
+        merged_links = list(dict.fromkeys(all_links + extract_links(full_text)))
+
         return ExtractionResult(
             text=full_text,
-            links=[],
+            links=merged_links,
             tables=[],
             embedded_image_paths=image_paths,
+            language=detect_language(full_text, user_language),
+            confidence=100.0,
             engine_used="parser",
-            page_count=len(prs.slides),
+            page_count=total_slides,
             file_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         )
-    
     except Exception as e:
         logger.error(f"PPTX extraction failed: {e}", exc_info=True)
-        return ExtractionResult(error=str(e))
+        return ExtractionResult(error=f"PPTX processing failed: {str(e)}")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Dispatcher
-# ─────────────────────────────────────────────────────────────────────────────
-
-# MIME type to extractor mapping
-_OFFICE_EXTRACTORS = {
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": extract_docx,
-    "application/msword": extract_docx,
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": extract_xlsx,
-    "application/vnd.ms-excel": extract_xlsx,
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation": extract_pptx,
-    "application/vnd.ms-powerpoint": extract_pptx,
-}
+def _update_progress(shared_state, job_id: str, page: int, total: int) -> None:
+    try:
+        if job_id in shared_state:
+            state = dict(shared_state[job_id])
+            state["page"] = page
+            state["total"] = total
+            shared_state[job_id] = state
+    except Exception:
+        pass
 
 
-def extract_office(
-    file_path: str,
-    mime_type: str,
-    config_dict: dict,
-    job_id: str,
-    shared_state: Any,
-) -> ExtractionResult:
-    """
-    Dispatch to the correct Office extractor based on MIME type.
-    
-    Supported MIME types:
-    - DOCX: application/vnd.openxmlformats-officedocument.wordprocessingml.document
-    - XLSX: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
-    - PPTX: application/vnd.openxmlformats-officedocument.presentationml.presentation
-    - Legacy .doc/.xls/.ppt formats are not supported and return an error result
-    
-    Args:
-        file_path: Path to the Office file
-        mime_type: MIME type string for dispatch
-        config_dict: Configuration dict
-        job_id: Job identifier
-        shared_state: Multiprocessing Manager dict proxy
-    
-    Returns:
-        ExtractionResult
-    """
-    extractor = _OFFICE_EXTRACTORS.get(mime_type)
-    
-    if extractor is None:
-        return ExtractionResult(
-            error=f"Unsupported Office document type: {mime_type}"
-        )
-    
-    return extractor(file_path, config_dict, job_id, shared_state)
+def _is_cancelled(shared_state, job_id: str) -> bool:
+    try:
+        return shared_state.get(job_id, {}).get("cancelled", False)
+    except Exception:
+        return False
