@@ -93,9 +93,11 @@ async def _run_bot(config) -> None:
     # ── Background tasks ──────────────────────────────────────────────────────
     async def run_background_tasks():
         """Start all background tasks after the bot is running."""
+        from bot.utils.broadcast import scheduled_broadcast_task
         reaper = asyncio.create_task(orphan_reaper_task(config))
         cleanup = asyncio.create_task(_periodic_cleanup_task(config))
-        await asyncio.gather(reaper, cleanup)
+        broadcast = asyncio.create_task(scheduled_broadcast_task(app))
+        await asyncio.gather(reaper, cleanup, broadcast)
 
     logger.info("All handlers registered")
     logger.info(f"Admin IDs: {config.admin_ids}")

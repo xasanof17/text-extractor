@@ -54,6 +54,7 @@ def register_admin_handlers(app, config):
     app.add_handler(CommandHandler("setpremiumtype", guard(set_premium_type_cmd)))
     app.add_handler(CommandHandler("gencode", guard(gen_code_cmd)))
     app.add_handler(CommandHandler("broadcast", guard(broadcast_cmd)))
+    app.add_handler(CommandHandler("schedule_broadcast", guard(schedule_broadcast_cmd)))
     app.add_handler(CommandHandler("userstats", guard(user_stats_cmd)))
     app.add_handler(CommandHandler("setlimit", guard(set_limit_cmd)))
     app.add_handler(CommandHandler("maintenance", guard(maintenance_cmd)))
@@ -461,3 +462,50 @@ async def unsubscribe_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     from bot.db.queries import unsubscribe_admin
     await unsubscribe_admin(update.effective_user.id, context.args[0].lower())
     await update.message.reply_text(f"✅ Unsubscribed from *{context.args[0]}* events\\.", parse_mode="MarkdownV2")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Scheduled broadcast (Task 16)
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def schedule_broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    /schedule_broadcast <ISO_datetime> <segment> <message>
+    Example: /schedule_broadcast 2026-07-04T10:00:00 free_only Happy July 4th!
+    """
+    if len(context.args) < 3:
+        await update.message.reply_text(
+            "Usage: /schedule_broadcast <ISO_datetime> <segment> <message>\n"
+            f"Segments: {', '.join(VALID_SEGMENTS)}\n"
+            "Datetime format: YYYY-MM-DDTHH:MM:SS (UTC)"
+        )
+        return
+
+    scheduled_for = context.args[0]
+    segment = context.args[1].lower()
+    message = " ".join(context.args[2:])
+
+    if segment not in VALID_SEGMENTS:
+        await update.message.reply_text(f"Invalid segment. Use: {', '.join(VALID_SEGMENTS)}")
+        return
+
+    # Validate datetime
+    try:
+        datetime.fromisoformat(scheduled_for)
+    except ValueError:
+        await update.message.reply_text("Invalid datetime format. Use: YYYY-MM-DDTHH:MM:SS")
+        return
+
+    from bot.db.queries import create_scheduled_notification
+    notif_id = await create_scheduled_notification(
+        target_segment=segment,
+        message=message,
+        scheduled_for=scheduled_for,
+        created_by=update.effective_user.id,
+    )
+
+    await update.message.reply_text(
+        f"✅ Broadcast scheduled (ID: {notif_id})\n"
+        f"Segment: {segment}\n"
+        f"Fires at: {scheduled_for} UTC"
+    )
