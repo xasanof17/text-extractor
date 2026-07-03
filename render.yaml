@@ -1,0 +1,47 @@
+services:
+  - type: web
+    name: text-extractor-bot
+    env: docker
+    region: oregon
+    plan: starter
+    branch: master
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false  # Must be set in dashboard
+      - key: ADMIN_IDS
+        sync: false  # Must be set in dashboard
+      - key: WEBHOOK_MODE
+        value: "true"
+      - key: WEBHOOK_URL
+        sync: false  # Set to your Render URL after first deploy
+      - key: WEBHOOK_PORT
+        value: "8080"
+      - key: MAX_FREE_MB
+        value: "10"
+      - key: MAX_PREMIUM_MB
+        value: "20"
+      - key: DAILY_FREE_LIMIT
+        value: "10"
+      - key: BURST_FREE_PER_MIN
+        value: "3"
+      - key: BURST_PAID_PER_MIN
+        value: "10"
+      - key: BURST_LIFETIME_PER_MIN
+        value: "20"
+      - key: OCR_CONFIDENCE_THRESHOLD
+        value: "65.0"
+      - key: MAX_WORKERS
+        value: "2"
+      - key: JOB_TIMEOUT_SECONDS
+        value: "120"
+      - key: HISTORY_EXPIRY_DAYS
+        value: "30"
+      - key: ACTIVITY_LOG_EXPIRY_DAYS
+        value: "90"
+    disk:
+      name: bot-data
+      mountPath: /app/data
+      sizeGB: 1
