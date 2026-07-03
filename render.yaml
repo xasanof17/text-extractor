@@ -10,13 +10,11 @@ services:
     healthCheckPath: /health
     envVars:
       - key: BOT_TOKEN
-        sync: false  # Must be set in dashboard
+        value: "8628755051:AAEClHnNIYMIY1B5w40Yv0flyUBnQKfc-r0"
       - key: ADMIN_IDS
-        sync: false  # Must be set in dashboard
+        value: "1553271433"
       - key: WEBHOOK_MODE
         value: "true"
-      - key: WEBHOOK_URL
-        sync: false  # Set to your Render URL after first deploy
       - key: WEBHOOK_PORT
         value: "8080"
       - key: MAX_FREE_MB

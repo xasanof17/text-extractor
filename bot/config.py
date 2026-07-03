@@ -122,9 +122,15 @@ class Config:
             self.effective_max_premium_mb = min(self.max_premium_mb, TELEGRAM_API_HARD_CAP_MB)
 
         if self.webhook_mode and not self.webhook_url:
-            raise ValueError(
-                "WEBHOOK_MODE=true requires WEBHOOK_URL to be set."
-            )
+            # Auto-detect Render.com external URL if not explicitly set
+            render_url = os.getenv("RENDER_EXTERNAL_URL")
+            if render_url:
+                self.webhook_url = render_url.rstrip("/")
+            else:
+                raise ValueError(
+                    "WEBHOOK_MODE=true requires WEBHOOK_URL to be set.\n"
+                    "On Render this is auto-detected from RENDER_EXTERNAL_URL."
+                )
 
     def to_worker_dict(self) -> dict:
         """

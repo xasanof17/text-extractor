@@ -87,8 +87,9 @@ async def _run_bot(config) -> None:
     app.add_error_handler(make_error_handler(config))
 
     # ── Post-update middleware ─────────────────────────────────────────────────
-    from bot.middleware import update_last_active_middleware
-    app.post_update = update_last_active_middleware  # type: ignore
+    # PTB v21 doesn't have assignable post_update — we use a low-priority handler instead
+    from bot.middleware import update_last_active_handler
+    app.add_handler(update_last_active_handler(), group=-1)
 
     # ── Background tasks ──────────────────────────────────────────────────────
     async def run_background_tasks():
