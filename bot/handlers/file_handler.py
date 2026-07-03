@@ -8,6 +8,7 @@ Fix #4: explicit except JobTimeoutError — user message + credit refund
    Workers return plain ExtractionResult only.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -221,20 +222,35 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if result is None:
         return
 
-    # ── Format and send result ────────────────────────────────────────────────
+    # ── Stream result with live-typing effect ────────────────────────────────
+    from bot.utils.streaming import StreamingMessage, stream_extraction_result
     from bot.formatter.telegram_formatter import format_result
 
     user_lang = db_user.get("language", "auto")
-    messages = format_result(result, user_lang, config.ocr_confidence_threshold)
 
-    for m in messages:
+    # Use streaming for single-page results (more engaging UX)
+    # Fall back to sectioned messages for multi-page (would be too long to stream in one message)
+    if result.page_count <= 3 and len(result.text or "") <= 3500:
+        # Stream into the existing status message
+        streaming_msg = StreamingMessage(status_msg)
+        await streaming_msg.start("✅ Done\\! Preparing your results\\.\\.\\.")
+        await asyncio.sleep(0.3)
+        await stream_extraction_result(streaming_msg, result, user_lang)
+    else:
+        # Multi-page: send sectioned messages (streaming would be too long)
         try:
-            await context.bot.send_message(
-                update.effective_chat.id, m, parse_mode="MarkdownV2"
-            )
+            await status_msg.edit_text("✅ Done\\! Sending results\\.\\.\\.", parse_mode="MarkdownV2")
         except Exception:
-            # If MarkdownV2 fails (e.g., unescaped chars), send as plain text
-            await context.bot.send_message(update.effective_chat.id, m)
+            pass
+        messages = format_result(result, user_lang, config.ocr_confidence_threshold)
+        for m in messages:
+            try:
+                await context.bot.send_message(
+                    update.effective_chat.id, m, parse_mode="MarkdownV2",
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                await context.bot.send_message(update.effective_chat.id, m)
 
     # Format choice keyboard
     keyboard = [
