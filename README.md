@@ -4,12 +4,15 @@ A production-quality Telegram bot that extracts structured data from any file: *
 
 Supports PDF, images (JPG/PNG/WEBP/TIFF), Office files (DOCX/XLSX/PPTX), ZIP archives, TXT, CSV, and HTML.
 
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/xasanof17/text-extractor)
+
 ---
 
 ## ✨ Features
 
 - **Universal File Support:** PDF (native + scanned), images, Word, Excel, PowerPoint, ZIP, plain text, HTML
 - **OCR Engine:** Tesseract (primary) + EasyOCR (fallback) with automatic confidence-gated switching
+- **Streaming Output:** Live-typing effect like ChatGPT/Claude for engaging UX ✨
 - **Structured Output:** Sectioned Telegram messages + downloadable .txt/.json exports
 - **Multi-Language:** Auto-detects language, supports Arabic + English + 15+ others
 - **Premium Tiers:** Free, paid, lifetime, credits — full monetization-ready system
