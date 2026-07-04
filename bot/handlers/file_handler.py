@@ -26,6 +26,23 @@ logger = logging.getLogger(__name__)
 MAINTENANCE_FLAG = "data/maintenance.txt"
 
 
+async def _send_message_safe(bot, chat_id, text, **kwargs):
+    """Send a Telegram message, falling back to plain text if MarkdownV2 fails."""
+    try:
+        return await bot.send_message(chat_id, text, **kwargs)
+    except Exception as exc:
+        if kwargs.get("parse_mode") == "MarkdownV2":
+            logger.warning("Telegram markdown send failed, retrying as plain text: %s", exc)
+            kwargs.pop("parse_mode", None)
+            return await bot.send_message(chat_id, text, **kwargs)
+        raise
+
+
+def _create_format_token(file_hash: str) -> str:
+    """Create a short callback token for a file hash."""
+    return uuid.uuid4().hex[:16]
+
+
 async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Receive a document or photo, run the full extraction pipeline."""
     config = context.bot_data["config"]
@@ -145,7 +162,13 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         user_lang = db_user.get("language", "auto")
         messages = format_result(result, user_lang, config.ocr_confidence_threshold)
         for m in messages:
-            await context.bot.send_message(update.effective_chat.id, m, parse_mode="MarkdownV2")
+            await _send_message_safe(
+                context.bot,
+                update.effective_chat.id,
+                m,
+                parse_mode="MarkdownV2",
+                disable_web_page_preview=True,
+            )
 
         _cleanup(temp_dir)
         if extract_dir:
@@ -253,13 +276,19 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await context.bot.send_message(update.effective_chat.id, m)
 
     # Format choice keyboard
+    token = _create_format_token(file_hash)
+    if "format_tokens" not in context.bot_data:
+        context.bot_data["format_tokens"] = {}
+    context.bot_data["format_tokens"][token] = file_hash
+
     keyboard = [
         [
-            InlineKeyboardButton("📄 Text file", callback_data=f"fmt:txt:{file_hash}"),
-            InlineKeyboardButton("🗂 JSON file", callback_data=f"fmt:json:{file_hash}"),
+            InlineKeyboardButton("📄 Text file", callback_data=f"fmt:txt:{token}"),
+            InlineKeyboardButton("🗂 JSON file", callback_data=f"fmt:json:{token}"),
         ]
     ]
-    await context.bot.send_message(
+    await _send_message_safe(
+        context.bot,
         update.effective_chat.id,
         "📥 *Download extracted data:*",
         reply_markup=InlineKeyboardMarkup(keyboard),
@@ -297,8 +326,13 @@ async def handle_format_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     fmt = parts[1]   # "txt" or "json"
-    file_hash = parts[2]
+    token = parts[2]
     user_id = query.from_user.id
+
+    file_hash = context.bot_data.get("format_tokens", {}).get(token)
+    if not file_hash:
+        await query.edit_message_text("⚠️ Download token expired or invalid. Please re-run the extraction.")
+        return
 
     from bot.db.queries import get_history_by_hash
     from bot.pipelines.base import ExtractionResult
